@@ -36,23 +36,36 @@ import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.nio.charset.Charset;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
+import java.util.concurrent.Future;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 public class ColdFusionSensor implements Sensor {
 
+    private static final Logger LOGGER = Loggers.get(ColdFusionSensor.class);
+
+    //Compiled once and shared: these are applied to every line of every file
+    private static final Pattern CF_TAG_COMPLEXITY =
+            Pattern.compile("(<cfif\\s|<cfelseif\\s|<cfcase\\s|<cfloop\\s|<cfoutput\\s*query|iif\\s*\\()");
+    private static final Pattern SCRIPT_COMPLEXITY =
+            Pattern.compile("(\\b(if|for|while|do|foreach)\\s*\\(|\\scase\\s+[\\w\"\"\\s]+:)");
+    private static final Pattern CF_TAG_OPEN =
+            Pattern.compile("(<cfif\\s|<cfelseif\\s|<cfcase\\s|<cfloop\\s|<cfoutput\\s*query|\\biif\\s*\\()");
+    private static final Pattern CF_TAG_CLOSE =
+            Pattern.compile("(</cfif|</cfcase|</cfloop|iif\\s*\\()");
+
     private final FileSystem fs;
     private final ActiveRules ruleProfile;
-    private final Logger LOGGER = Loggers.get(ColdFusionSensor.class);
 
     public ColdFusionSensor(FileSystem fs, ActiveRules ruleProfile) {
         Preconditions.checkNotNull(fs);
@@ -121,75 +134,92 @@ public class ColdFusionSensor implements Sensor {
     private void measureProcessor(SensorContext context) {
         LOGGER.info("Starting measure processor");
 
-        ExecutorService executorService = Executors.newSingleThreadExecutor();
-        List<Callable<Integer>> callableTasks = new ArrayList<>();
-
+        final List<InputFile> inputFiles = new ArrayList<>();
         for (InputFile inputFile : fs.inputFiles(fs.predicates().hasLanguage(ColdFusionPlugin.LANGUAGE_KEY))) {
-            Callable<Integer> callableTask = () -> {
-                try {
-                    metricsCounter(inputFile, context);
-                    return 1;
-                } catch (IOException e) {
-                    return 0;
-                }
-            };
-            callableTasks.add(callableTask);
+            inputFiles.add(inputFile);
         }
 
+        if (inputFiles.isEmpty()) {
+            LOGGER.info("Measure processor done");
+            return;
+        }
+
+        final List<Callable<FileMetrics>> callableTasks = new ArrayList<>(inputFiles.size());
+        for (InputFile inputFile : inputFiles) {
+            callableTasks.add(() -> countMetrics(inputFile));
+        }
+
+        final int threads = Math.min(inputFiles.size(), Runtime.getRuntime().availableProcessors());
+        final ExecutorService executorService = Executors.newFixedThreadPool(threads);
+
         try {
-            executorService.invokeAll(callableTasks);
-            executorService.shutdown();
-            executorService.awaitTermination(2, TimeUnit.MINUTES);
+            //Counting is IO and CPU bound and touches nothing shared, so it runs in parallel.
+            //Saving measures is not known to be thread safe, so it stays on the sensor thread.
+            for (Future<FileMetrics> future : executorService.invokeAll(callableTasks)) {
+                try {
+                    saveMetrics(future.get(), context);
+                } catch (ExecutionException e) {
+                    LOGGER.error("Could not compute metrics", e.getCause());
+                }
+            }
         } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
             LOGGER.error("",e);
+        } finally {
+            executorService.shutdown();
         }
 
         LOGGER.info("Measure processor done");
     }
 
+    private void saveMetrics(FileMetrics metrics, SensorContext context) {
+        context.<Integer>newMeasure().forMetric(CoreMetrics.COMMENT_LINES).on(metrics.inputFile).withValue(metrics.commentLines).save();
+        context.<Integer>newMeasure().forMetric(CoreMetrics.NCLOC).on(metrics.inputFile).withValue(metrics.linesOfCode).save();
+        context.<Integer>newMeasure().forMetric(CoreMetrics.LINES).on(metrics.inputFile).withValue(metrics.lines).save();
+        context.<Integer>newMeasure().forMetric(CoreMetrics.COMPLEXITY).on(metrics.inputFile).withValue(metrics.complexity).save();
+    }
+
     //Very basic and naive line of code counter for Coldfusion
     //Might count a line of code as comment
-    private void metricsCounter(InputFile inputFile, SensorContext context) throws IOException {
+    private FileMetrics countMetrics(InputFile inputFile) throws IOException {
         String currentLine;
         int commentLines = 0;
         int blankLines = 0;
         int lines = 0;
         int complexity = 1;
 
+        //InputFile.charset() is not populated by every InputFile implementation, so fall
+        //back to the filesystem encoding rather than the platform default.
+        final Charset charset = inputFile.charset() != null ? inputFile.charset() : fs.encoding();
 
-        try (BufferedReader reader = new BufferedReader(new InputStreamReader(inputFile.inputStream()))) {
-            if (inputFile.inputStream() != null) {
-                while ((currentLine = reader.readLine()) != null) {
-                    lines++;
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(inputFile.inputStream(), charset))) {
+            while ((currentLine = reader.readLine()) != null) {
+                lines++;
 
-                    if (currentLine.contains("<!--")) {
-                        commentLines++;
-                        if (currentLine.contains("-->")) {
-                            continue;
-                        }
-                        commentLines++;
-                        lines++;
-                        while (!(reader.readLine()).contains("-->")) {
-                            lines++;
-                            commentLines++;
-                        }
-                    } else if (currentLine.trim().isEmpty()) {
-                        blankLines++;
+                if (currentLine.contains("<!--")) {
+                    commentLines++;
+                    if (currentLine.contains("-->")) {
                         continue;
                     }
-
-                    complexity = getLineComplexity(currentLine, complexity);
+                    commentLines++;
+                    lines++;
+                    while (!(reader.readLine()).contains("-->")) {
+                        lines++;
+                        commentLines++;
+                    }
+                } else if (currentLine.trim().isEmpty()) {
+                    blankLines++;
+                    continue;
                 }
+
+                complexity = getLineComplexity(currentLine, complexity);
             }
         }
         int linesOfCode = lines-blankLines-commentLines;
         // every 100 lines of code add 1 to the content's complexity
         complexity = complexity + (linesOfCode / 100);
 
-        context.<Integer>newMeasure().forMetric(CoreMetrics.COMMENT_LINES).on(inputFile).withValue(commentLines).save();
-        context.<Integer>newMeasure().forMetric(CoreMetrics.NCLOC).on(inputFile).withValue(linesOfCode).save();
-        context.<Integer>newMeasure().forMetric(CoreMetrics.LINES).on(inputFile).withValue(lines).save();
-        context.<Integer>newMeasure().forMetric(CoreMetrics.COMPLEXITY).on(inputFile).withValue(complexity).save();
+        return new FileMetrics(inputFile, commentLines, linesOfCode, lines, complexity);
     }
 
     private int getLineComplexity(String currentLine, int complexity) {
@@ -200,28 +230,27 @@ public class ColdFusionSensor implements Sensor {
         int thisLineComplexitySubtract = 0;
 
         // SCORE INCREMENTS
-        mcCabeComplexity += countRegexOccurrences(currentLine, "(<cfif\\s|<cfelseif\\s|<cfcase\\s|<cfloop\\s|<cfoutput\\s*query|iif\\s*\\()");
-        mcCabeComplexity += countRegexOccurrences(currentLine, "(\\b(if|for|while|do|foreach)\\s*\\(|\\scase\\s+[\\w\"\"\\s]+:)");
+        mcCabeComplexity += countRegexOccurrences(currentLine, CF_TAG_COMPLEXITY);
+        mcCabeComplexity += countRegexOccurrences(currentLine, SCRIPT_COMPLEXITY);
 
-        thisLineComplexityAdd = countRegexOccurrences(currentLine, "(<cfif\\s|<cfelseif\\s|<cfcase\\s|<cfloop\\s|<cfoutput\\s*query|\\biif\\s*\\()") * lineByLineComplexityIncrement;
+        thisLineComplexityAdd = countRegexOccurrences(currentLine, CF_TAG_OPEN) * lineByLineComplexityIncrement;
         // TODO: account for script {braces} as well as non-braced if(?)do;else do;
         // The current implementation just counts any opening and closing braces. That's Cheating (and gives inaccurate readings).
-        thisLineComplexityAdd += countRegexOccurrences(currentLine,"\\{") * lineByLineComplexityIncrement;
+        thisLineComplexityAdd += countChar(currentLine, '{') * lineByLineComplexityIncrement;
 
         lineByLineComplexity += thisLineComplexityAdd;
 
         // SCORE DECREMENTS
         // Assume iif closes itself on the same line it opens
-        thisLineComplexitySubtract = (currentLine.split("(</cfif|</cfcase|</cfloop|iif\\s*\\()").length  - 1) * lineByLineComplexityIncrement;
-        thisLineComplexitySubtract += countRegexOccurrences(currentLine,"\\}") * lineByLineComplexityIncrement;
+        thisLineComplexitySubtract = (CF_TAG_CLOSE.split(currentLine).length  - 1) * lineByLineComplexityIncrement;
+        thisLineComplexitySubtract += countChar(currentLine,'}') * lineByLineComplexityIncrement;
         lineByLineComplexity -=  thisLineComplexitySubtract;
 
         complexity += mcCabeComplexity + lineByLineComplexity;
         return complexity;
     }
 
-    private int countRegexOccurrences(String str, String regex) {
-        Pattern pattern = Pattern.compile(regex);
+    private int countRegexOccurrences(String str, Pattern pattern) {
         Matcher matcher = pattern.matcher(str);
         int matches = 0;
         while (matcher.find()) {
@@ -229,5 +258,31 @@ public class ColdFusionSensor implements Sensor {
         }
         return matches;
     }
-}
 
+    private int countChar(String str, char character) {
+        int matches = 0;
+        for (int i = 0; i < str.length(); i++) {
+            if (str.charAt(i) == character) {
+                matches++;
+            }
+        }
+        return matches;
+    }
+
+    private static final class FileMetrics {
+
+        private final InputFile inputFile;
+        private final int commentLines;
+        private final int linesOfCode;
+        private final int lines;
+        private final int complexity;
+
+        private FileMetrics(InputFile inputFile, int commentLines, int linesOfCode, int lines, int complexity) {
+            this.inputFile = inputFile;
+            this.commentLines = commentLines;
+            this.linesOfCode = linesOfCode;
+            this.lines = lines;
+            this.complexity = complexity;
+        }
+    }
+}
